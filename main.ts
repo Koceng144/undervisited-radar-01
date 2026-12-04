@@ -115,6 +115,9 @@ function scoreSnapshot(snap: any): string[] {
     }
     // New launches (< 4 non-zero days) are a lottery: never pick them.
     if (nz.length < 4) continue;
+    // V6: a very young launch (4 non-zero days) whose last day already fell
+    // below the previous day is fading, not ramping: skip it.
+    if (nz.length <= 4 && nz.length >= 2 && nz[nz.length - 1][1] < nz[nz.length - 2][1]) continue;
 
     const [s, a] = logFit(nz);
     const level = Math.exp(a + s * (n - 1));
@@ -131,8 +134,8 @@ function scoreSnapshot(snap: any): string[] {
     const sess = typeof g.avg_session_min === "number" ? g.avg_session_min : 14;
     const age = typeof g.days_since_release === "number" ? g.days_since_release : 999;
     // Staying-power nudge to the growth rate.
-    const q = 0.04 * Math.log(Math.max(0.01, fav) / 0.05)
-      + 0.025 * (sess - 14) / 10;
+    const q = Math.min(0.05, 0.04 * Math.log(Math.max(0.01, fav) / 0.05)
+      + 0.025 * (sess - 14) / 10);
 
     let sEff = s + q;
     let L = level;
