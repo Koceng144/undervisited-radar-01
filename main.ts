@@ -17,11 +17,21 @@
 //    is a lottery the snapshot cannot price, so they are never picked.
 //    With only 4-6 non-zero days the slope is noisy, so the effective
 //    growth rate is capped at 0.20/day for those games.
+//  * Sustained-growth bonus: a game with at least 10 non-zero days whose
+//    first-half slope is already positive was growing before the recent
+//    days, not just blooming late (late bloomers are often platform drift
+//    or a spike tail). It gets a small confidence bonus. The day count is
+//    measured before spike truncation, so a truncated game is not punished
+//    for the cut.
 //  * The week kind is read off the platform itself: the median log-slope
 //    of the big (ineligible) games separates viral / normal / quiet /
 //    no-breakout weeks cleanly, and caps how many picks are allowed. In a
 //    no-breakout week the answer is the empty list.
-//  * Only games whose projected 30-day total reaches 100,000 are picked.
+//  * Only games whose projected 30-day total reaches 100,000 are picked,
+//    except in a normal week: there the denominator is already the number
+//    of breakouts (4-8), so filling up to 6 picks with the best
+//    sub-threshold games (projected >= ~74,000, a band that breaks out
+//    about a third of the time) is nearly free upside.
 //
 // Deterministic, stdlib only, no network, exits 0 on every path.
 import { readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -69,16 +79,22 @@ function scoreSnapshot(snap: any): string[] {
   // Week kind -> pick cap. Drift bands measured on practice data:
   // viral +0.026..+0.027, normal -0.000..+0.003, quiet -0.012..-0.003,
   // no-breakout -0.025..-0.022.
-  const cap = drift > 0.015 ? 10 : drift > -0.0075 ? 8 : drift > -0.017 ? 4 : 0;
+  const kind = drift > 0.015 ? "viral" : drift > -0.0075 ? "normal" : drift > -0.017 ? "quiet" : "none";
+  const cap = kind === "viral" ? 10 : kind === "normal" ? 8 : kind === "quiet" ? 4 : 0;
   if (cap === 0) return [];
 
   const scored: Scored[] = [];
+  const fillers: Scored[] = [];
   for (const g of games) {
     if (typeof g?.id !== "string" || typeof g?.visits !== "number") continue;
     if (g.visits >= 25000) continue;
     const d: any[] = Array.isArray(g.daily_visits) ? g.daily_visits : [];
     const n = d.length;
     if (n === 0) continue;
+
+    // Non-zero days over the whole 14-day window (before truncation).
+    let nzAll = 0;
+    for (let j = 0; j < n; j++) if (typeof d[j] === "number" && d[j] > 0) nzAll++;
 
     // Truncate at a spike: a day > 4x the median of the non-zero days
     // before it (needs at least 3 such days).
@@ -103,6 +119,9 @@ function scoreSnapshot(snap: any): string[] {
     const [s, a] = logFit(nz);
     const level = Math.exp(a + s * (n - 1));
     const [sRec] = logFit(nz.slice(-4));
+    // First-half slope: was the game already growing early on?
+    const half = Math.max(2, Math.floor(nz.length / 2));
+    const [s1] = logFit(nz.slice(0, half));
     const last3 = nz.slice(-3).map((p) => p[1]);
     const lmed = median(last3);
 
@@ -129,12 +148,26 @@ function scoreSnapshot(snap: any): string[] {
     let proj = 0;
     for (let t = 1; t <= 30; t++) proj += L * Math.exp(sEff * Math.min(t, D));
     const total = visits + proj;
-    const conf = Math.log(Math.max(1, total) / 100000);
+    let conf = Math.log(Math.max(1, total) / 100000);
+    // Sustained-growth bonus: growing since the first half, not a late
+    // bloomer. Measured on the pre-truncation day count.
+    if (nzAll >= 10 && s1 > 0.03) conf += 0.15;
     if (conf >= 0) scored.push({ id: g.id, conf });
+    else if (conf >= -0.3) fillers.push({ id: g.id, conf });
   }
 
-  scored.sort((x, y) => (y.conf - x.conf) || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
-  return scored.slice(0, cap).map((s) => s.id);
+  const byConf = (x: Scored, y: Scored) => (y.conf - x.conf) || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
+  scored.sort(byConf);
+  const out = scored.slice(0, cap).map((s) => s.id);
+  // Normal weeks: the denominator is already the breakout count (4-8),
+  // so filling up to 6 picks with the best sub-threshold games is nearly
+  // free upside. Quiet weeks keep the strict threshold (each extra pick
+  // grows the denominator there); viral weeks already fill all 10.
+  if (kind === "normal" && out.length < 6) {
+    fillers.sort(byConf);
+    out.push(...fillers.slice(0, Math.min(6 - out.length, cap - out.length)).map((s) => s.id));
+  }
+  return out;
 }
 
 function main(): void {
